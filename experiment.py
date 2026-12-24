@@ -32,7 +32,8 @@ def features(frame):
     return np.column_stack((load, load * load))
 
 
-def normal_scores(reference, cal, test):
+def _calibration_and_test_scores(reference, cal, test):
+    """Fit on known normal training points; do not read labels of the test set."""
     ref = reference.loc[~reference.is_spike]
     val = cal.loc[~cal.is_spike]
     if min(len(ref), len(val)) < 20:
@@ -48,11 +49,42 @@ def normal_scores(reference, cal, test):
         return frame.latency_ms.to_numpy() - regressor.predict(features(frame))
 
     funcs = {"global_mad": global_mad, "load_residual": residual}
-    thresholds, scores = {}, {}
-    for method, score in funcs.items():
-        thresholds[method] = float(np.quantile(score(val), 1 - ALPHA, method="higher"))
-        scores[method] = score(test)
-    return thresholds, scores
+    return ({k: f(val) for k, f in funcs.items()}, {k: f(test) for k, f in funcs.items()})
+
+
+def _threshold(values, budget):
+    if not np.isfinite(budget) or not 0 < budget < 1:
+        raise ValueError("budget must be finite and strictly between zero and one")
+    return float(np.quantile(values, 1 - budget, method="higher"))
+
+
+def normal_scores(reference, cal, test):
+    calibration_scores, test_scores = _calibration_and_test_scores(reference, cal, test)
+    return {k: _threshold(v, ALPHA) for k, v in calibration_scores.items()}, test_scores
+
+
+def budget_curve(reference, cal, test, budgets=(.005, .01, .02, .05)):
+    """Audit prespecified alert budgets; thresholds never use test observations.
+
+    The test labels are used only for the retrospective counts, not for choosing
+    an operating point. Each detector is fitted once for the whole grid.
+    """
+    calibration_scores, test_scores = _calibration_and_test_scores(reference, cal, test)
+    actual = test.is_spike.to_numpy(dtype=bool)
+    rows = []
+    for budget in budgets:
+        for method, scores in test_scores.items():
+            cut = _threshold(calibration_scores[method], budget)
+            flag = scores > cut
+            tp = int(np.sum(actual & flag))
+            fp = int(np.sum(~actual & flag))
+            fn = int(np.sum(actual & ~flag))
+            rows.append({"method": method, "budget": float(budget), "threshold": cut,
+                         "true_alerts": tp, "false_alerts": fp, "missed": fn,
+                         "normal_count": int((~actual).sum()),
+                         "false_alarm_rate": fp / (~actual).sum() if (~actual).any() else np.nan,
+                         "recall": tp / (tp + fn) if tp + fn else np.nan})
+    return pd.DataFrame.from_records(rows)
 
 
 def evaluate(reference, cal, test):
@@ -82,13 +114,14 @@ def draw(out):
     truth = out.loc[out.is_spike]
     for ax, method in zip(axes, ("global_mad", "load_residual")):
         alerts = out.loc[out[method + "_flag"]]
-        ax.plot(out.timestamp, out.latency_ms, label="Latency", lw=.9, color="#51606b")
+        ax.plot(out.timestamp, out.latency_ms, label="Задержка", lw=.9, color="#51606b")
         ax.scatter(truth.timestamp, truth.latency_ms, s=35, marker="o",
-                   facecolors="none", edgecolors="#0b6665", label="Injected spike")
+                   facecolors="none", edgecolors="#0b6665", label="Внесённый всплеск")
         ax.scatter(alerts.timestamp, alerts.latency_ms, s=20, marker="x",
-                   color="#c43b1d", label="Alarm")
-        ax.set(title=method, ylabel="Latency (ms)")
+                   color="#c43b1d", label="Тревога")
+        ax.set(title={"global_mad": "Общий порог", "load_residual": "Порог с учётом нагрузки"}[method], ylabel="Задержка, мс")
         ax.legend(loc="upper left")
+    axes[-1].set_xlabel("Время, UTC")
     fig.autofmt_xdate()
     fig.tight_layout()
     return fig
@@ -105,6 +138,7 @@ def main():
     data.to_csv(args.out / "synthetic_latency.csv", index=False)
     out.to_csv(args.out / "holdout_predictions.csv", index=False)
     metrics.to_csv(args.out / "metrics.csv")
+    budget_curve(train, cal, test).to_csv(args.out / "alert_budgets.csv", index=False)
     print(f"train={len(train)}, calibration={len(cal)}, test={len(test)}, holdout spikes={test.is_spike.sum()}")
     print(metrics.round(4).to_string())
     draw(out).savefig(args.out / "alarms.png", dpi=150)
